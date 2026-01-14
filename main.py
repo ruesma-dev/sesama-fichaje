@@ -1,22 +1,19 @@
 # main.py
 from __future__ import annotations
 
+import json
 import logging
-from datetime import date
 
-from sesame_connector import SesameClient  # Cliente de la librería sesame-api
-
-from config.settings import ConsumerSettings
-from application.use_cases.task_from_attendance_use_cases import TaskFromAttendanceUseCases
-from infrastructure.tasks.sesame_task_repository import SesameTaskRepository
-from interface_adapters.controllers.daily_attendance_controller import DailyAttendanceController
-
-
-# 👇 Lista de empleados a los que aplicar el proceso
-#    Si la lista está vacía, se aplicaría a todos los empleados activos.
-EMPLOYEE_IDS = [
-    "9b58696a-d0d1-4294-b592-2f79a5436c77",
-]
+from application.pipelines.vacations_pipeline import build_vacations_pipeline
+from application.use_cases.get_vacations_by_employee_year_use_case import (
+    GetVacationsByEmployeeYearUseCase,
+)
+from config.env_loader import load_project_dotenv
+from config.settings import ConsumerSettings, SesameApiSettings
+from infrastructure.employees.sesame_employees_repository import SesameEmployeesRepository
+from infrastructure.http.sesame_http_client import SesameHttpClient
+from infrastructure.vacations.sesame_vacations_repository import SesameVacationsRepository
+from interface_adapters.controllers.vacations_controller import VacationsController
 
 
 def _configure_logging(level: str) -> None:
@@ -26,48 +23,68 @@ def _configure_logging(level: str) -> None:
     )
 
 
-def build_controller() -> DailyAttendanceController:
-    # Cliente Sesame (viene de la librería sesame-api / sesame_connector)
-    sesame_client = SesameClient.from_env()
+def build_controller(
+    *,
+    consumer: ConsumerSettings,
+    sesame_api: SesameApiSettings,
+) -> VacationsController:
+    logger = logging.getLogger("sesame-vacations-consumer")
 
-    # Repositorio de tareas REAL contra Sesame
-    tasks_repo = SesameTaskRepository()
-
-    # Caso de uso para crear tareas en base al resumen de asistencia
-    task_uc = TaskFromAttendanceUseCases(task_port=tasks_repo)
-
-    controller = DailyAttendanceController(
-        sesame_client=sesame_client,
-        task_uc=task_uc,
-        logger=logging.getLogger("sesame-consumer"),
+    http_client = SesameHttpClient(settings=sesame_api, logger=logger)
+    employees_repo = SesameEmployeesRepository(
+        http_client=http_client,
+        page_limit=consumer.page_limit,
+        logger=logger,
     )
-    return controller
+    vacations_repo = SesameVacationsRepository(
+        http_client=http_client,
+        page_limit=consumer.page_limit,
+        logger=logger,
+    )
+
+    uc = GetVacationsByEmployeeYearUseCase(
+        employees_port=employees_repo,
+        vacations_port=vacations_repo,
+    )
+
+    pipeline = build_vacations_pipeline(uc=uc, logger=logger)
+
+    return VacationsController(pipeline=pipeline, logger=logger)
 
 
 def main() -> None:
-    settings = ConsumerSettings.from_env()
-    _configure_logging(settings.log_level)
+    # 1) Cargar .env lo primero
+    load_project_dotenv()
 
-    log = logging.getLogger("sesame-consumer")
-    log.info("Arrancando microservicio sesame-consumer...")
+    # 2) Ya puedes leer settings
+    consumer = ConsumerSettings.from_env()
+    _configure_logging(consumer.log_level)
 
-    controller = build_controller()
-    today_str = date.today().isoformat()
+    sesame_api = SesameApiSettings.from_env()
+    logging.getLogger("app").info("Sesame base_url=%s", sesame_api.base_url)
 
-    result = controller.run_for_date(
-        date_str=today_str,
-        employee_ids=EMPLOYEE_IDS,
+    controller = build_controller(consumer=consumer, sesame_api=sesame_api)
+
+    result = controller.run(
+        year=consumer.vacations_year,
+        employee_ids=consumer.employee_ids,
+        include_inactive_employees=consumer.include_inactive_employees,
     )
 
-    created_tasks = result.get("created_tasks") or []
-    log.info(
-        "Total tareas creadas hoy (%s) para employee_ids=%s: %d",
-        today_str,
-        EMPLOYEE_IDS,
-        len(created_tasks),
-    )
+    # Ejemplo de salida JSON (útil para integrarlo con el siguiente microservicio/ETL)
+    payload = [
+        {
+            "employee_id": r.employee.id,
+            "employee_name": r.employee.full_name,
+            "year": r.year,
+            "days_off": [d.day.isoformat() for d in r.days_off if d.day],
+            "total_seconds": r.total_seconds,
+            "total_hours": r.total_hours,
+        }
+        for r in result
+    ]
 
-    log.info("Ejecución finalizada.")
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":
