@@ -1,0 +1,9 @@
+# requirements.txt
+# sesame-fichaje/requirements.txt
+
+# Librería cliente de Sesame (tu paquete sesame-api)
+# Para desarrollo local, asumiendo que sesame-api está en ../sesame-api:
+-e ../sesame-api
+
+# Pydantic para los modelos de dominio de este microservicio
+pydantic>=2.0
